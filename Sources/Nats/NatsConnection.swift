@@ -26,17 +26,31 @@ class ConnectionHandler: ChannelInboundHandler {
     let lang = "Swift"
     let version = "0.0.1"
 
-    internal var connectedUrl: URL?
+    // A reconnect loop, an attempt's cancellation and the event loops write these from
+    // different threads; an unguarded write races with another and can release the old value
+    // twice.
+    private let _connectedUrl = NIOLockedValueBox<URL?>(nil)
+    internal var connectedUrl: URL? {
+        get { _connectedUrl.withLockedValue { $0 } }
+        set { _connectedUrl.withLockedValue { $0 = newValue } }
+    }
     internal let allocator = ByteBufferAllocator()
     internal var inputBuffer: ByteBuffer
     private let inputBufferLock = NIOLock()
-    internal var channel: Channel?
+    private let _channel = NIOLockedValueBox<Channel?>(nil)
+    internal var channel: Channel? {
+        get { _channel.withLockedValue { $0 } }
+        set { _channel.withLockedValue { $0 = newValue } }
+    }
 
-    private var eventHandlerStore: [NatsEventKind: [NatsEventHandler]] = [:]
+    private let eventHandlerStore = NIOLockedValueBox<[NatsEventKind: [NatsEventHandler]]>([:])
 
     // Connection options
     internal var retryOnFailedConnect = false
-    private var urls: [URL]
+    private let _urls: NIOLockedValueBox<[URL]>
+    private var urls: [URL] {
+        _urls.withLockedValue { $0 }
+    }
     // nanoseconds representation of TimeInterval
     private let reconnectWait: UInt64
     private let maxReconnects: Int?
@@ -68,10 +82,22 @@ class ConnectionHandler: ChannelInboundHandler {
     private let serverInfo = NIOLockedValueBox<ServerInfo?>(nil)
     private var auth: Auth?
     private let parseRemainder = NIOLockedValueBox<Data?>(nil)
-    private var pingTask: RepeatedTask?
+    private let _pingTask = NIOLockedValueBox<RepeatedTask?>(nil)
+    private var pingTask: RepeatedTask? {
+        get { _pingTask.withLockedValue { $0 } }
+        set { _pingTask.withLockedValue { $0 = newValue } }
+    }
     private var outstandingPings = ManagedAtomic<UInt8>(0)
-    private var reconnectAttempts = 0
-    private var reconnectTask: Task<(), Error>? = nil
+    private let _reconnectAttempts = ManagedAtomic<Int>(0)
+    private var reconnectAttempts: Int {
+        get { _reconnectAttempts.load(ordering: .relaxed) }
+        set { _reconnectAttempts.store(newValue, ordering: .relaxed) }
+    }
+    /// The running reconnect loop, nil once it has ended.
+    private let _reconnectTask = NIOLockedValueBox<Task<(), Error>?>(nil)
+    private var reconnectTask: Task<(), Error>? {
+        _reconnectTask.withLockedValue { $0 }
+    }
     private let capturedConnectionError = NIOLockedValueBox<Error?>(nil)
 
     private var group: MultiThreadedEventLoopGroup
@@ -83,7 +109,11 @@ class ConnectionHandler: ChannelInboundHandler {
     >(nil)
 
     private let pingQueue = ConcurrentQueue<RttCommand>()
-    private(set) var batchBuffer: BatchBuffer?
+    private let _batchBuffer = NIOLockedValueBox<BatchBuffer?>(nil)
+    private(set) var batchBuffer: BatchBuffer? {
+        get { _batchBuffer.withLockedValue { $0 } }
+        set { _batchBuffer.withLockedValue { $0 = newValue } }
+    }
 
     init(
         inputBuffer: ByteBuffer, urls: [URL], reconnectWait: TimeInterval, maxReconnects: Int?,
@@ -94,7 +124,7 @@ class ConnectionHandler: ChannelInboundHandler {
         clientCertificateChain: [NIOSSLCertificate]? = nil,
         clientPrivateKey: NIOSSLPrivateKey? = nil, retryOnFailedConnect: Bool
     ) {
-        self.urls = urls
+        self._urls = NIOLockedValueBox(urls)
         self.group = .singleton
         self.inputBuffer = allocator.buffer(capacity: 1024)
         self.reconnectWait = UInt64(reconnectWait * 1_000_000_000)
@@ -720,8 +750,10 @@ class ConnectionHandler: ChannelInboundHandler {
                 guard let url = URL(string: connectUrl) else {
                     continue
                 }
-                if !self.urls.contains(url) {
-                    urls.append(url)
+                _urls.withLockedValue { urls in
+                    if !urls.contains(url) {
+                        urls.append(url)
+                    }
                 }
             }
         }
@@ -898,12 +930,10 @@ class ConnectionHandler: ChannelInboundHandler {
         } else {
             logger.error("unexpected error: \(error)")
         }
-        let currentState = state.withLockedValue { $0 }
-        if currentState == .pending || currentState == .connecting {
-            handleDisconnect()
-        } else if currentState == .disconnected {
-            handleReconnect()
-        }
+        // No reconnect from here. Closing the channel fails an attempt in progress through
+        // channelInactive, and whoever made the attempt (connect() or the reconnect loop) goes
+        // on from there; a connected channel reconnects through channelInactive. Starting a
+        // loop here as well ran a second one beside the first.
     }
 
     func handleDisconnect() {
@@ -935,7 +965,23 @@ class ConnectionHandler: ChannelInboundHandler {
     }
 
     func handleReconnect() {
-        reconnectTask = Task {
+        // One reconnect loop at a time: a second one makes its own connection attempts beside
+        // the first, on the same channel and batch buffer.
+        _reconnectTask.withLockedValue { reconnectTask in
+            guard reconnectTask == nil else {
+                logger.debug("Reconnect already in progress. Ignoring duplicate trigger.")
+                return
+            }
+            reconnectTask = makeReconnectTask()
+        }
+    }
+
+    private func makeReconnectTask() -> Task<(), Error> {
+        Task {
+            defer {
+                _reconnectTask.withLockedValue { $0 = nil }
+            }
+
             var connected = false
             while !Task.isCancelled
                 && (maxReconnects == nil || self.reconnectAttempts < maxReconnects!)
@@ -1075,7 +1121,10 @@ extension ConnectionHandler {
 
     internal func fire(_ event: NatsEvent) {
         let eventKind = event.kind()
-        guard let handlerStore = self.eventHandlerStore[eventKind] else { return }
+        // Handlers run outside the lock, so one may add or remove a listener.
+        guard let handlerStore = self.eventHandlerStore.withLockedValue({ $0[eventKind] }) else {
+            return
+        }
 
         for handler in handlerStore {
             handler.handler(event)
@@ -1088,12 +1137,10 @@ extension ConnectionHandler {
 
         let id = String.hash()
 
-        for event in events {
-            if self.eventHandlerStore[event] == nil {
-                self.eventHandlerStore[event] = []
+        self.eventHandlerStore.withLockedValue { store in
+            for event in events {
+                store[event, default: []].append(NatsEventHandler(lid: id, handler: handler))
             }
-            self.eventHandlerStore[event]?.append(
-                NatsEventHandler(lid: id, handler: handler))
         }
 
         return id
@@ -1102,13 +1149,12 @@ extension ConnectionHandler {
 
     internal func removeListener(_ id: String) {
 
-        for event in NatsEventKind.all {
-
-            let handlerStore = self.eventHandlerStore[event]
-            if let store = handlerStore {
-                self.eventHandlerStore[event] = store.filter { $0.listenerId != id }
+        self.eventHandlerStore.withLockedValue { store in
+            for event in NatsEventKind.all {
+                if let handlers = store[event] {
+                    store[event] = handlers.filter { $0.listenerId != id }
+                }
             }
-
         }
 
     }
